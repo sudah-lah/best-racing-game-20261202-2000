@@ -105,7 +105,7 @@ function placeCarAtProgress(car, track, progress) {
   const idx = Math.floor(
     ((progress % track.totalLength) / track.totalLength) * track.count,
   );
-  const p = track.samples.points[idx % track.count];
+  const p = track.points[idx % track.count];
   const angle = p.angle;
   const px = Math.cos(angle);
   const py = Math.sin(angle);

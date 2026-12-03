@@ -1,172 +1,297 @@
-// physics.js — one arcade car model shared by the player and the AI.
-// Velocity is a vector; grip pulls it toward the heading, drifting loosens
-// that pull, and the track edge + other cars push back. No per-frame
-// allocation in the hot path beyond the numbers themselves.
+// Senja GP — physics.js
+// One job: the track spline, car movement, lap counting, AI driving
+// and collisions. Nothing here draws anything or listens to keys.
 
-import { PHYSICS } from './config.js';
+import { WORLD, RACE } from "./config.js";
+import { clamp, wrapAngle, angleDifference } from "./random.js";
 
-export function makeCar(spec, x, y, angle) {
+// ---------------------------------------------------------------------------
+// Track sampling: a closed Catmull-Rom spline through the control points.
+// ---------------------------------------------------------------------------
+
+export function sampleTrack(controlPoints, perSegment) {
+  const n = controlPoints.length;
+  const points = [];
+  for (let i = 0; i < n; i += 1) {
+    const p0 = controlPoints[(i - 1 + n) % n];
+    const p1 = controlPoints[i];
+    const p2 = controlPoints[(i + 1) % n];
+    const p3 = controlPoints[(i + 2) % n];
+    for (let s = 0; s < perSegment; s += 1) {
+      const t = s / perSegment;
+      const t2 = t * t;
+      const t3 = t2 * t;
+      const x =
+        0.5 *
+        (2 * p1[0] +
+          (-p0[0] + p2[0]) * t +
+          (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 +
+          (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3);
+      const y =
+        0.5 *
+        (2 * p1[1] +
+          (-p0[1] + p2[1]) * t +
+          (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 +
+          (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3);
+      points.push({ x, y });
+    }
+  }
+  // Tangent angle and cumulative distance for every sample.
+  const count = points.length;
+  const dist = new Array(count).fill(0);
+  let total = 0;
+  for (let i = 0; i < count; i += 1) {
+    const a = points[i];
+    const b = points[(i + 1) % count];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    a.angle = Math.atan2(dy, dx);
+    const seg = Math.sqrt(dx * dx + dy * dy);
+    dist[i] = total;
+    total += seg;
+  }
+  return { points, dist, totalLength: total, count };
+}
+
+export function nearestSample(track, x, y, hint) {
+  const { points, count } = track;
+  let best = hint || 0;
+  let bestD = Infinity;
+  // A full scan is cheap at this sample count and never gets stuck
+  // in a local minimum the way a windowed search can on a hairpin.
+  for (let i = 0; i < count; i += 1) {
+    const dx = points[i].x - x;
+    const dy = points[i].y - y;
+    const d = dx * dx + dy * dy;
+    if (d < bestD) {
+      bestD = d;
+      best = i;
+    }
+  }
+  return { index: best, distance: Math.sqrt(bestD) };
+}
+
+// ---------------------------------------------------------------------------
+// Cars
+// ---------------------------------------------------------------------------
+
+export function createCar(track, carDef, color, name, isPlayer, gridSlot) {
+  const start = track.points[0];
+  const angle = track.points[0].angle;
+  // Grid: two columns behind the start line, so the field looks like
+  // a real start instead of a single-file queue.
+  const back = 70 + Math.floor(gridSlot / 2) * 62;
+  const side = gridSlot % 2 === 0 ? -42 : 42;
+  const px = Math.cos(angle);
+  const py = Math.sin(angle);
+  const nx = -py;
+  const ny = px;
   return {
-    spec, x, y, angle,
-    vx: 0, vy: 0,
-    speed: 0,           // forward speed along the heading
-    steer: 0,           // smoothed steering input -1..1
+    x: start.x - px * back + nx * side,
+    y: start.y - py * back + ny * side,
+    angle,
+    speed: 0,
+    nitro: 30,
     drifting: false,
-    nitro: 40,
-    nitroOn: false,
-    offTrack: false,
-    sliding: 0,         // how sideways the car is travelling (for smoke + sound)
-    idx: 0,             // nearest centreline sample (hint for next frame)
-    lat: 0,             // signed distance from the centreline
-    lap: 0,             // laps completed
-    gate: 0,            // next sector gate index that must be passed
-    totalProgress: 0,   // lap * trackLength + progress, for ranking
+    offRoad: false,
+    progress: -back,
+    lap: 1,
     finished: false,
-    finishTime: 0,
-    lapStart: 0,
-    lastLap: 0,
-    bestLap: 0,
-    wrongWay: false,
-    scrape: 0,          // 0..1, how hard the car is scraping the edge
+    finishTime: null,
+    bestLap: null,
+    lapStartProgress: 0,
+    lapStartTime: 0,
+    lastSample: 0,
+    slip: 0,
+    color,
+    name,
+    isPlayer,
+    carDef,
+    gridSlot,
+    aiSkill: 0.86 + Math.random() * 0.12,
+    wobble: Math.random() * Math.PI * 2,
   };
 }
 
-export function resetOnGrid(car, track, slot, slots) {
-  const back = 30 + Math.floor(slot / 2) * 70;
-  const side = slot % 2 === 0 ? -40 : 40;
-  const idx = (track.count - Math.round(back / 14)) % track.count;
-  const h = track.heading[idx];
-  car.x = track.pts[idx][0] - Math.sin(h) * side;
-  car.y = track.pts[idx][1] + Math.cos(h) * side;
-  car.angle = h;
-  car.vx = 0; car.vy = 0; car.speed = 0; car.steer = 0;
-  car.drifting = false; car.nitro = 40; car.nitroOn = false;
-  car.idx = idx; car.lat = side;
-  car.lap = 0; car.gate = 0; car.totalProgress = 0;
-  car.finished = false; car.finishTime = 0;
-  car.lapStart = 0; car.lastLap = 0; car.bestLap = 0;
-  car.wrongWay = false; car.scrape = 0;
+function applyLapProgress(car, track, raceTime) {
+  const found = nearestSample(track, car.x, car.y, car.lastSample);
+  const idx = found.index;
+  let delta = idx - car.lastSample;
+  if (delta > track.count / 2) delta -= track.count;
+  if (delta < -track.count / 2) delta += track.count;
+  const step = track.totalLength / track.count;
+  car.progress += delta * step;
+  car.lastSample = idx;
+  car.offRoad = found.distance > WORLD.roadHalfWidth;
+  const lapFloat = car.progress / track.totalLength;
+  const lap = Math.floor(lapFloat) + 1;
+  if (lap !== car.lap) {
+    const lapTime = raceTime - car.lapStartTime;
+    if (car.lap >= 1 && lapTime > 5) {
+      if (car.bestLap === null || lapTime < car.bestLap) {
+        car.bestLap = lapTime;
+      }
+    }
+    car.lap = lap;
+    car.lapStartTime = raceTime;
+    car.lapStartProgress = car.progress;
+  }
+  if (!car.finished && car.progress >= RACE.laps * track.totalLength) {
+    car.finished = true;
+    car.finishTime = raceTime;
+  }
+  return found;
 }
 
-// input: { throttle: 0..1, brake: 0..1, steer: -1..1, drift: bool, nitro: bool }
-export function stepCar(car, input, track, dt, raceTime) {
-  const spec = car.spec;
-  const top = spec.topSpeed + (car.nitroOn && car.nitro > 0 ? PHYSICS.nitroBoost : 0);
-  // Steering: less bite at very low speed, less twitch at very high speed.
-  const speedAbs = Math.abs(car.speed);
-  const steerAuthority = Math.min(1, speedAbs / 120) * (1 / (1 + speedAbs / 900));
-  const targetSteer = input.steer * spec.handling;
-  car.steer += (targetSteer - car.steer) * Math.min(1, dt * 10);
-  car.angle += car.steer * PHYSICS.steerRate * steerAuthority * dt * (car.speed < 0 ? -1 : 1);
+export function updateCar(car, track, dt, control, raceTime) {
+  const def = car.carDef;
+  const speedFactor = clamp(Math.abs(car.speed) / def.topSpeed, 0, 1);
 
-  // Longitudinal: throttle, brake/reverse, drag, off-track drag.
-  const fwdX = Math.cos(car.angle), fwdY = Math.sin(car.angle);
-  let accel = 0;
-  if (input.throttle > 0) accel += spec.accel * input.throttle;
-  if (input.brake > 0) {
-    accel -= car.speed > 30 ? spec.brake * input.brake : spec.accel * 0.55 * input.brake;
+  // Steering: sharper at low speed, steadier at full speed.
+  const steerAuthority = def.turnRate * (1 - speedFactor * 0.45);
+  const direction = car.speed >= 0 ? 1 : -1;
+  car.angle += control.steer * steerAuthority * dt * direction;
+  if (control.drift && Math.abs(car.speed) > 240) {
+    car.angle += control.steer * 1.1 * dt * direction;
+    car.drifting = true;
+    car.slip = clamp(car.slip + dt * 2.2, 0, 1);
+  } else {
+    car.drifting = false;
+    car.slip = Math.max(0, car.slip - dt * 3);
   }
-  car.speed += accel * dt;
-  const drag = car.offTrack ? PHYSICS.offTrackDrag : 0.12;
-  car.speed -= car.speed * drag * dt;
-  if (car.speed > top) car.speed = top;
-  if (car.speed < -180) car.speed = -180;
 
-  // Nitro burns only while held and moving; drifting refills it.
-  car.nitroOn = input.nitro && car.nitro > 0 && car.speed > 200;
-  if (car.nitroOn) car.nitro = Math.max(0, car.nitro - 42 * dt);
-  car.drifting = input.drift && speedAbs > 220 && Math.abs(car.steer) > 0.25;
-  if (car.drifting) car.nitro = Math.min(PHYSICS.nitroMax, car.nitro + PHYSICS.nitroGainDrift * dt);
-
-  // Velocity follows the heading with grip; drifting lets the tail hang out.
-  // NOTE: car.speed stays the integrated longitudinal speed. It must NOT be
-  // overwritten from the velocity projection here: velocity chases the
-  // heading at a finite rate, so writing speed back from it would divide
-  // every acceleration by that lag and the car would never reach its pace.
-  const grip = car.offTrack ? PHYSICS.offTrackGrip : (car.drifting ? PHYSICS.driftGrip : PHYSICS.grip);
-  const wantVx = fwdX * car.speed, wantVy = fwdY * car.speed;
-  const k = Math.min(1, grip * dt);
-  car.vx += (wantVx - car.vx) * k;
-  car.vy += (wantVy - car.vy) * k;
-  car.x += car.vx * dt;
-  car.y += car.vy * dt;
-  const latSpeed = -car.vx * Math.sin(car.angle) + car.vy * Math.cos(car.angle);
-  car.sliding = Math.abs(latSpeed) / Math.max(120, Math.abs(car.speed) + 60);
-
-  // Track limits: nearest sample + lateral offset; soft wall with a scrape.
-  car.idx = track.nearest(car.x, car.y, car.idx);
-  car.lat = track.lateral(car.x, car.y, car.idx);
-  car.offTrack = Math.abs(car.lat) > track.halfWidth;
-  car.scrape = 0;
-  const limit = track.halfWidth + 26;
-  if (Math.abs(car.lat) > limit) {
-    const h = track.heading[car.idx];
-    const nx = -Math.sin(h), ny = Math.cos(h);
-    const over = Math.abs(car.lat) - limit;
-    const side = Math.sign(car.lat);
-    car.x -= nx * side * over;
-    car.y -= ny * side * over;
-    const intoWall = car.vx * nx * side + car.vy * ny * side;
-    if (intoWall > 0) {
-      // Slide along the rail: take the outward velocity out (plus a small
-      // bounce) so the car can keep moving and steer back onto the road.
-      // Only a hard hit costs speed; a gentle scrape just costs time.
-      car.vx -= nx * side * intoWall * (1 + PHYSICS.wallBounce);
-      car.vy -= ny * side * intoWall * (1 + PHYSICS.wallBounce);
-      car.scrape = Math.min(1, intoWall / 300);
-      if (intoWall > 150) car.speed *= 0.85;
+  // Throttle, braking and drag.
+  if (control.throttle > 0) {
+    car.speed += def.accel * control.throttle * dt;
+  } else if (control.throttle < 0) {
+    if (car.speed > 20) {
+      car.speed -= def.accel * 1.5 * dt;
+    } else {
+      car.speed -= def.accel * 0.5 * dt;
     }
-    car.idx = track.nearest(car.x, car.y, car.idx);
-    car.lat = track.lateral(car.x, car.y, car.idx);
   }
+  const usingNitro = control.nitro && car.nitro > 0 && car.speed > 60;
+  if (usingNitro) {
+    car.speed += RACE.nitroBoostAccel * dt;
+    car.nitro = Math.max(0, car.nitro - RACE.nitroDrainPerSecond * dt);
+  }
+  if (car.drifting) {
+    car.nitro = Math.min(
+      RACE.nitroMax,
+      car.nitro + RACE.nitroGainPerDriftSecond * dt,
+    );
+    car.speed -= car.speed * 0.12 * dt;
+  }
+  // Aerodynamic drag and rolling resistance.
+  car.speed -= car.speed * 0.35 * dt;
+  car.speed -= Math.sign(car.speed) * 26 * dt;
+  if (Math.abs(car.speed) < 4 && control.throttle === 0) car.speed = 0;
+  const top = usingNitro ? def.topSpeed * 1.28 : def.topSpeed;
+  car.speed = clamp(car.speed, -def.reverseSpeed, top);
 
-  // Lap + sector bookkeeping, from the centreline progress.
-  const prog = track.progressOf(car.idx);
-  const prevTotal = car.totalProgress;
-  car.totalProgress = car.lap * track.length + prog;
-  // Wrong way: progress dropped sharply while the car is moving forward.
-  car.wrongWay = car.totalProgress < prevTotal - 60 && car.speed > 60;
-  // Sector gates: the car must cross each gate in order before the lap counts.
-  if (car.gate < track.gates.length && car.idx >= track.gates[car.gate] &&
-      car.idx < track.gates[car.gate] + 40) {
-    car.gate++;
+  // Move along the heading, with a sideways slide while drifting.
+  const slide = car.slip * 0.35;
+  const moveAngle = car.angle + slide * control.steer * 0.6;
+  car.x += Math.cos(moveAngle) * car.speed * dt;
+  car.y += Math.sin(moveAngle) * car.speed * dt;
+
+  const found = applyLapProgress(car, track, raceTime);
+  if (car.offRoad) {
+    car.speed *= 1 - WORLD.offRoadSlowdown * dt * 1.4;
   }
-  // Crossing the start line with every gate passed completes a lap.
-  // progPrev is where the car was last frame: it must have been near the
-  // end of the lap, so the start-line wrap is a lap, not a wrong-way jump.
-  if (car.gate >= track.gates.length && car.idx < 12 && prevTotal > 0) {
-    const progPrev = prevTotal - car.lap * track.length;
-    if (progPrev > track.length - 600) {
-      car.lap++;
-      car.gate = 0;
-      car.wrongWay = false;
-      car.totalProgress = car.lap * track.length + prog;
-      const lapTime = raceTime - car.lapStart;
-      car.lapStart = raceTime;
-      if (lapTime > 5) {
-        car.lastLap = lapTime;
-        if (car.bestLap === 0 || lapTime < car.bestLap) car.bestLap = lapTime;
-        car.nitro = Math.min(PHYSICS.nitroMax, car.nitro + PHYSICS.nitroGainLap);
+  return found;
+}
+
+// ---------------------------------------------------------------------------
+// AI driving: chase a point ahead on the centreline, brake for corners,
+// drift the hairpins, use nitro on the straights.
+// ---------------------------------------------------------------------------
+
+export function aiControl(car, track, raceTime, rank, totalCars) {
+  const found = nearestSample(track, car.x, car.y, car.lastSample);
+  const lookAhead = 10 + Math.floor(Math.abs(car.speed) / 55);
+  const target = track.points[(found.index + lookAhead) % track.count];
+  const targetAngle = Math.atan2(target.y - car.y, target.x - car.x);
+  const diff = angleDifference(car.angle, targetAngle);
+  const steer = clamp(diff * 2.4, -1, 1);
+
+  // Corner ahead: sample further out and brake if the road bends hard.
+  const far = track.points[(found.index + 34) % track.count];
+  const farAngle = Math.atan2(far.y - car.y, far.x - car.x);
+  const farDiff = Math.abs(angleDifference(car.angle, farAngle));
+  let throttle = 1;
+  if (farDiff > 0.9 && Math.abs(car.speed) > 340) throttle = -0.6;
+  else if (farDiff > 0.55 && Math.abs(car.speed) > 460) throttle = 0.25;
+
+  // Rubber-banding: cars behind get a little extra pace, leaders a
+  // little less, so the field stays close into lap 3.
+  const band = (rank - 1) / Math.max(1, totalCars - 1);
+  const pace = (0.94 + band * 0.14) * car.aiSkill;
+  const drift = farDiff > 0.8 && Math.abs(car.speed) > 300;
+  const nitro =
+    car.nitro > 88 && farDiff < 0.25 && Math.abs(car.speed) > 380;
+  return {
+    steer,
+    throttle: throttle * pace,
+    drift,
+    nitro,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Collisions: soft circles. A hit shoves both cars apart and scrubs
+// speed off both, never a hard stop.
+// ---------------------------------------------------------------------------
+
+export function resolveCollisions(cars) {
+  for (let i = 0; i < cars.length; i += 1) {
+    for (let j = i + 1; j < cars.length; j += 1) {
+      const a = cars[i];
+      const b = cars[j];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      const minDist = (a.carDef.length + b.carDef.length) * 0.52;
+      if (dist > 0.01 && dist < minDist) {
+        const nx = dx / dist;
+        const ny = dy / dist;
+        const push = (minDist - dist) / 2;
+        a.x -= nx * push;
+        a.y -= ny * push;
+        b.x += nx * push;
+        b.y += ny * push;
+        a.speed *= RACE.collisionSlowdown + 0.28;
+        b.speed *= RACE.collisionSlowdown + 0.28;
       }
     }
   }
 }
 
-// Soft car-car collision: push both apart along the line between them and
-// trade a little speed, so the pack can rub without anyone getting stuck.
-export function collideCars(a, b) {
-  const dx = b.x - a.x, dy = b.y - a.y;
-  const dist = Math.hypot(dx, dy) || 1;
-  const min = (a.spec.length + b.spec.length) * 0.52;
-  if (dist >= min) return;
-  const nx = dx / dist, ny = dy / dist;
-  const overlap = (min - dist) / 2;
-  a.x -= nx * overlap; a.y -= ny * overlap;
-  b.x += nx * overlap; b.y += ny * overlap;
-  const rel = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
-  if (rel < 0) {
-    const push = -rel * 0.5 + PHYSICS.bumpPush * 0.12;
-    a.vx -= nx * push; a.vy -= ny * push;
-    b.vx += nx * push; b.vy += ny * push;
+export function rankCars(cars) {
+  return cars
+    .slice()
+    .sort((a, b) => {
+      if (a.finished && b.finished) return a.finishTime - b.finishTime;
+      if (a.finished) return -1;
+      if (b.finished) return 1;
+      return b.progress - a.progress;
+    })
+    .map((car, i) => ({ car, rank: i + 1 }));
+}
+
+export function formatTime(seconds) {
+  if (seconds === null || seconds === undefined || !isFinite(seconds)) {
+    return "--:--.---";
   }
+  const m = Math.floor(seconds / 60);
+  const s = seconds - m * 60;
+  const whole = Math.floor(s);
+  const ms = Math.floor((s - whole) * 1000);
+  return (
+    String(m).padStart(2, "0") +
+    ":" +
+    String(whole).padStart(2, "0") +
+    "." +
+    String(ms).padStart(3, "0")
+  );
 }

@@ -5,13 +5,55 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Senja GP — Sunset Grand Prix</title>
 <style>
-  html, body { margin: 0; padding: 0; background: #160f24; height: 100%; overflow: hidden; }
-  #wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
-  canvas { display: block; background: #1d2b1a; box-shadow: 0 0 60px rgba(0,0,0,.6); }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #1d1533;
+    color: #f5f0e6;
+    font-family: system-ui, sans-serif;
+  }
+  #wrap {
+    width: 1280px;
+    margin: 0 auto;
+    padding: 12px 0 24px;
+  }
+  h1 {
+    margin: 4px 0 2px;
+    font-size: 28px;
+    color: #ffd166;
+  }
+  p.sub {
+    margin: 0 0 10px;
+    color: #bfe8ff;
+    font-size: 15px;
+  }
+  canvas {
+    display: block;
+    width: 1280px;
+    height: 800px;
+    background: #2b1e4f;
+    border-radius: 12px;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
+  }
+  .keys {
+    margin-top: 10px;
+    font-size: 14px;
+    color: #c9c9d4;
+  }
+  .keys b { color: #ffffff; }
 </style>
 </head>
 <body>
-<div id="wrap"><canvas id="game" width="1280" height="720"></canvas></div>
+<div id="wrap">
+  <h1>Senja GP — Sunset Grand Prix</h1>
+  <p class="sub">Dua trek orisinal, tiga mobil berbeda karakter, 8 mobil, 3 lap. Drift mengisi nitro, nitro memberi boost.</p>
+  <canvas id="game" width="1280" height="800"></canvas>
+  <p class="keys">
+    <b>Gas</b> W / ↑ &nbsp; <b>Rem</b> S / ↓ &nbsp; <b>Setir</b> A D / ← → &nbsp;
+    <b>Drift</b> Space &nbsp; <b>Nitro</b> Shift / N &nbsp; <b>Pause</b> P &nbsp;
+    <b>Restart</b> R &nbsp; <b>Suara</b> M &nbsp; <b>Mulai</b> Enter
+  </p>
+</div>
 <script type="module" src="./src/main.js"></script>
 </body>
 </html>

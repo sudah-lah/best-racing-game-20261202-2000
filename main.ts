@@ -1,30 +1,28 @@
-// main.ts — Senja GP's hand-in program (Node 22, standard library only).
-// It copies game/ and screenshots/ from this repository into the output
-// directory (/output on the grader, MAKEFUN_OUTPUT_DIR anywhere else) and
-// writes /output/dossier.json with buildDossier from vendor/makefun-game.ts,
-// so the dossier is byte for byte what the scorer rebuilds from the same
-// files. It runs twice on the grader and both runs must write the same
-// bytes, so it deletes the output directory first and copies deterministically.
+import { cpSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { buildDossier } from "./vendor/makefun-game.ts";
 
-import { cpSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { buildDossier } from './vendor/makefun-game.ts';
+// Where the finished entry goes: the platform's output dir, or /output.
+const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
 
-const repoRoot = dirname(fileURLToPath(import.meta.url));
-const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+// The repository root is the folder holding this file, so the program
+// works no matter which directory it is started from.
+const repoRoot = join(fileURLToPath(import.meta.url), "..");
 
-rmSync(outDir, { recursive: true, force: true });
+// Make sure the output folder exists before anything is copied into it.
 mkdirSync(outDir, { recursive: true });
-cpSync(join(repoRoot, 'game'), join(outDir, 'game'), { recursive: true });
-cpSync(join(repoRoot, 'screenshots'), join(outDir, 'screenshots'), { recursive: true });
 
-const dossier = buildDossier(outDir, {
-  text_max_bytes: 163840,
-  screenshots: { max: 4, max_bytes: 262144 },
-  game_max_files: 993,
-  game_max_bytes: 50331648,
-  game_path_max_bytes: 1000,
-});
-writeFileSync(join(outDir, 'dossier.json'), dossier);
-console.log(`Senja GP: wrote ${outDir}/dossier.json (${dossier.length} bytes)`);
+// Hand the game in: copy the whole game folder and the screenshots
+// folder from the repository into the output folder, exactly as they are.
+for (const folder of ["game", "screenshots"]) {
+  const source = join(repoRoot, folder);
+  if (existsSync(source)) {
+    cpSync(source, join(outDir, folder), { recursive: true });
+  }
+}
+
+// Write the dossier from what is now in the output folder, using the
+// kit's own library, so the dossier matches the handed-in files exactly.
+const dossier = buildDossier(outDir, { text_max_bytes: 65536 });
+writeFileSync(join(outDir, "dossier.json"), dossier);
